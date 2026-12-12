@@ -1,0 +1,170 @@
+import System
+import Rhino
+import Rhino.UI
+import Eto.Forms as forms
+import Eto.Drawing as drawing
+import rhinoscriptsyntax as rs
+import scriptcontext as sc
+
+
+class TextExtrudeDialog(forms.Dialog[bool]):
+    def __init__(self):
+        super().__init__()
+        self.Title = "Extruded Text Generator"
+        self.Padding = drawing.Padding(12)
+        self.Resizable = False
+        self.parsed_values = None
+
+        fields = [
+            ("text", "Text", "HELLO"),
+            ("height", "Size (Height)", "25.0"),
+            ("x", "X Position", "0.0"),
+            ("y", "Y Position", "0.0"),
+            ("font", "Font", "Arial"),
+            ("padding", "Padding", "0.0"),
+            ("depth", "Extrude Depth", "6.0"),
+        ]
+
+        self.boxes = {}
+        layout = forms.DynamicLayout()
+        layout.Spacing = drawing.Size(6, 8)
+
+        for key, label_text, default_val in fields:
+            lbl = forms.Label()
+            lbl.Text = label_text
+
+            tb = forms.TextBox()
+            tb.Text = default_val
+            tb.Width = 180
+            self.boxes[key] = tb
+
+            layout.AddRow(lbl, tb)
+
+        ok_btn = forms.Button()
+        ok_btn.Text = "Create"
+        ok_btn.Click += self.on_create
+
+        cancel_btn = forms.Button()
+        cancel_btn.Text = "Cancel"
+        cancel_btn.Click += self.on_cancel
+
+        self.DefaultButton = ok_btn
+        self.AbortButton = cancel_btn
+
+        btn_row = forms.DynamicLayout()
+        btn_row.Spacing = drawing.Size(8, 0)
+        btn_row.AddRow(None, ok_btn, cancel_btn)
+        layout.AddRow(btn_row)
+
+        self.Content = layout
+
+    def on_create(self, sender, e):
+        try:
+            text = self.boxes["text"].Text
+            if not text:
+                forms.MessageBox.Show("Please enter text.", "Missing Input")
+                return
+
+            height = float(self.boxes["height"].Text)
+            x = float(self.boxes["x"].Text)
+            y = float(self.boxes["y"].Text)
+            font = self.boxes["font"].Text.strip() or "Arial"
+            padding = float(self.boxes["padding"].Text)
+            depth = float(self.boxes["depth"].Text)
+
+            if height <= 0.0 or depth <= 0.0:
+                forms.MessageBox.Show("Size and Extrude Depth must be greater than 0.", "Invalid Input")
+                return
+
+            self.parsed_values = (text, height, x, y, font, padding, depth)
+            self.Close(True)
+        except ValueError:
+            forms.MessageBox.Show("Enter valid numbers for Size, X, Y, Padding, and Extrude Depth.", "Invalid Input")
+
+    def on_cancel(self, sender, e):
+        self.parsed_values = None
+        self.Close(False)
+
+
+def run():
+    dlg = TextExtrudeDialog()
+    accepted = dlg.ShowModal(Rhino.UI.RhinoEtoApp.MainWindow)
+    if not accepted or not dlg.parsed_values:
+        print("Cancelled.")
+        return
+
+    text, height, x, y, font, padding, extrude_depth = dlg.parsed_values
+    tol = sc.doc.ModelAbsoluteTolerance
+    base_origin = Rhino.Geometry.Point3d(x, y, 0.0)
+    all_curve_ids = []
+    cursor_x = x
+
+    for ch in text:
+        if ch == " ":
+            cursor_x += height * 0.5 + padding
+            continue
+
+        char_plane = Rhino.Geometry.Plane(
+            Rhino.Geometry.Point3d(cursor_x, y, 0.0),
+            Rhino.Geometry.Vector3d.XAxis,
+            Rhino.Geometry.Vector3d.YAxis,
+        )
+        outline_curves = Rhino.Geometry.Curve.CreateTextOutlines(
+            ch,
+            font,
+            height,
+            0,
+            True,
+            char_plane,
+            1.0,
+            tol,
+        )
+
+        if not outline_curves:
+            cursor_x += height * 0.5 + padding
+            continue
+
+        bbox = Rhino.Geometry.BoundingBox.Empty
+        for crv in outline_curves:
+            if crv:
+                bbox.Union(crv.GetBoundingBox(True))
+                obj_id = sc.doc.Objects.AddCurve(crv)
+                if obj_id != System.Guid.Empty:
+                    all_curve_ids.append(obj_id)
+
+        if bbox.IsValid:
+            glyph_width = max(bbox.Max.X - bbox.Min.X, 0.0)
+            cursor_x += glyph_width + padding
+        else:
+            cursor_x += height * 0.5 + padding
+
+    if not all_curve_ids:
+        print("Failed to generate outline curves.")
+        return
+
+    planar_brep_ids = rs.AddPlanarSrf(all_curve_ids)
+    if not planar_brep_ids:
+        print("Failed to create planar surfaces.")
+        return
+
+    extrusion_vector = Rhino.Geometry.Vector3d(0.0, 0.0, extrude_depth)
+    path_line_id = rs.AddLine(base_origin, base_origin + extrusion_vector)
+
+    extruded_ids = []
+    try:
+        for brep_id in planar_brep_ids:
+            ext_id = rs.ExtrudeSurface(brep_id, path_line_id, cap=True)
+            if ext_id:
+                extruded_ids.append(ext_id)
+    finally:
+        rs.DeleteObject(path_line_id)
+
+    rs.DeleteObjects(planar_brep_ids)
+    rs.DeleteObjects(all_curve_ids)
+
+    sc.doc.Views.Redraw()
+    print("Created {} extruded character solid(s) at ({}, {}).".format(len(extruded_ids), x, y))
+
+
+if __name__ == "__main__":
+    run()
